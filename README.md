@@ -1,13 +1,25 @@
 # spicey
 
-Run [SPICE](https://en.wikipedia.org/wiki/SPICE) simulations in native javascript. An alternative to [ngspice](https://ngspice.sourceforge.io/)
+Run [SPICE](https://en.wikipedia.org/wiki/SPICE) simulations in native JavaScript/TypeScript. An alternative to [ngspice](https://ngspice.sourceforge.io/).
 
 [![npm version](https://img.shields.io/npm/v/spicey.svg)](https://www.npmjs.com/package/spicey)
 
-```tsx
+## Install
+
+```bash
+bun add spicey
+# or
+npm install spicey
+```
+
+## Usage
+
+### AC analysis
+
+```ts
 import { simulate, formatAcResult } from "spicey"
 
-const net1 = `
+const netlist = `
 Demo of a simple AC circuit
 
 v1 1 0 dc 0 ac 1
@@ -18,37 +30,54 @@ c1 2 0 100u
 .end
 `
 
-const result1 = simulate(net1)
-
-formatAcResult(result1.ac)
-`
-  "f(Hz), 1:|V|,∠V(deg), 2:|V|,∠V(deg)
-  1.00000, 1.00000,0.00000, 0.999822,-1.07987
-  1.02329, 1.00000,0.00000, 0.999814,-1.10502
-  1.04713, 1.00000,0.00000, 0.999805,-1.13075
-  1.07152, 1.00000,0.00000, 0.999796,-1.15708
-  1.09648, 1.00000,0.00000, 0.999786,-1.18403
-  1.12202, 1.00000,0.00000, 0.999776,-1.21160
-  1.14815, 1.00000,0.00000, 0.999766,-1.23981
-  1.17490, 1.00000,0.00000, 0.999755,-1.26868
-  1.20226, 1.00000,0.00000, 0.999743,-1.29822
-  ..."
-`)
+const result = simulate(netlist)
+console.log(formatAcResult(result.ac))
 ```
 
-## Proposed directory structure
+### Transient analysis with MOSFETs & BJTs
 
-To make it easy to extend the simulator (for example to add transistor models later), the library is now organized into focused modules:
+```ts
+import { simulate, formatTranResult, spiceyTranToVGraphs } from "spicey"
+
+const netlist = `
+* NMOS common-source inverter
+.model NMOD NMOS (VTO=1.5 KP=2e-3 LAMBDA=0.01)
+Vdd vdd 0 DC 5
+Vin gate 0 PULSE(0 5 1u 0.1u 0.1u 4u 10u)
+Rd vdd drain 1k
+M1 drain gate 0 0 NMOD W=100u L=100u
+.print tran v(gate) v(drain)
+.tran 0.2u 10u
+.end
+`
+
+const { circuit, tran } = simulate(netlist)
+console.log(formatTranResult(tran))
+
+// Convert transient waveforms into Circuit JSON voltage graphs for circuit-to-svg
+const graphs = spiceyTranToVGraphs(tran, circuit, "nmos_inverter")
+```
+
+## Supported SPICE elements & directives
+
+- **Passives:** Resistors (`R`), Capacitors (`C`), Inductors (`L`)
+- **Sources:** Independent Voltage Sources (`V`) with `DC`, `AC`, `PULSE(...)`, `PWL(...)`
+- **Semiconductors & switches:**
+  - Diodes (`D` + `.model <name> D (IS=... N=...)`)
+  - Voltage-controlled switches (`S` + `.model <name> SW/VSWITCH (RON=... ROFF=... VON=... VOFF=... VT=... VH=...)`)
+  - Level-1 MOSFETs (`M<name> <d> <g> <s> [<b>] <model> [W=...] [L=...]` + `.model <name> NMOS/PMOS (VTO=... KP=... LAMBDA=...)`)
+  - Ebers-Moll BJTs (`Q<name> <c> <b> <e> <model>` + `.model <name> NPN/PNP (IS=... BF=... BR=... NF=... NR=...)`)
+- **Analyses & probes:** `.ac dec|lin <N> <f1> <f2>`, `.tran <dt> <tstop>`, `.print tran v(<node>)`
+
+## Directory structure
 
 ```
 lib/
   analysis/            # High-level simulation entry points (simulate, simulateAC, simulateTRAN)
-  constants/           # Shared numeric constants
-  formatting/          # Result formatting helpers
-  math/                # Numeric utilities such as Complex arithmetic and matrix solvers
-  parsing/             # Netlist parsing and circuit data structures
-  stamping/            # Matrix/RHS stamping helpers for modified nodal analysis
+  constants/           # Shared numeric and physical constants
+  formatting/          # Table and Circuit JSON voltage-graph formatters
+  math/                # Complex arithmetic and dense real/complex linear solvers
+  parsing/             # SPICE netlist parser and circuit data structures
+  stamping/            # Modified nodal analysis (MNA) stamping helpers and transistor models
   utils/               # Generic helpers (e.g., logarithmic sweeps)
 ```
-
-Each exported function lives in its own file with a matching name, so new capabilities can be added without creating monolithic modules.
