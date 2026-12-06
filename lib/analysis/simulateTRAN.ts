@@ -5,6 +5,12 @@ import type { ParsedCircuit } from "../parsing/parseNetlist"
 import { stampAdmittanceReal } from "../stamping/stampAdmittanceReal"
 import { stampCurrentReal } from "../stamping/stampCurrentReal"
 import { stampVoltageSourceReal } from "../stamping/stampVoltageSourceReal"
+import {
+  evaluateBjt,
+  evaluateMosfet,
+  stampBjtReal,
+  stampMosfetReal,
+} from "../stamping/transistor-models"
 
 /**
  * Compute a stable timestep and number of steps for the transient analysis.
@@ -30,6 +36,7 @@ function stampAllElementsAtTime(
   dt: number,
   x: number[],
   iter: number,
+  bjtJunctionState: Array<{ vbe: number; vbc: number }>,
 ) {
   // Resistors (conductance to ground and between nodes)
   for (const r of ckt.R) {
@@ -99,6 +106,37 @@ function stampAllElementsAtTime(
     stampAdmittanceReal(A, ckt.nodes, nPlus, nMinus, gd)
     stampCurrentReal(b, ckt.nodes, nPlus, nMinus, ieq)
   }
+
+  // MOSFETs (Level-1 Shichman-Hodges)
+  for (const m of ckt.M) {
+    const vd = m.nd === 0 ? 0 : (x[m.nd - 1] ?? 0)
+    const vg = m.ng === 0 ? 0 : (x[m.ng - 1] ?? 0)
+    const vs = m.ns === 0 ? 0 : (x[m.ns - 1] ?? 0)
+    stampMosfetReal(A, b, ckt.nodes, m, vd, vg, vs)
+  }
+
+  // BJTs (Ebers-Moll) with junction voltage limiting
+  for (let i = 0; i < ckt.Q.length; i++) {
+    const q = ckt.Q[i]!
+    const state = bjtJunctionState[i]!
+    const vc = q.nc === 0 ? 0 : (x[q.nc - 1] ?? 0)
+    const vb = q.nb === 0 ? 0 : (x[q.nb - 1] ?? 0)
+    const ve = q.ne === 0 ? 0 : (x[q.ne - 1] ?? 0)
+    const ev = stampBjtReal(
+      A,
+      b,
+      ckt.nodes,
+      q,
+      vc,
+      vb,
+      ve,
+      state.vbe,
+      state.vbc,
+      iter > 0,
+    )
+    state.vbe = ev.vbe
+    state.vbc = ev.vbc
+  }
 }
 
 /**
@@ -143,23 +181,41 @@ function simulateTRAN(ckt: ParsedCircuit) {
   })
   const elementCurrents: Record<string, number[]> = {}
 
+  const hasTransistors = ckt.M.length > 0 || ckt.Q.length > 0
+  const maxIter = hasTransistors ? 50 : 20
+  let xPrevStep = new Array(Nvar).fill(0)
+
   let t = 0
   for (let step = 0; step <= steps; step++, t = step * dt) {
     times.push(t)
-    let x = new Array(Nvar).fill(0)
+    let x = hasTransistors ? [...xPrevStep] : new Array(Nvar).fill(0)
+    const bjtJunctionState = ckt.Q.map((q) => ({
+      vbe: q.vbePrev,
+      vbc: q.vbcPrev,
+    }))
 
-    for (let iter = 0; iter < 20; iter++) {
+    for (let iter = 0; iter < maxIter; iter++) {
       const A = Array.from({ length: Nvar }, () => new Array(Nvar).fill(0))
       const b = new Array(Nvar).fill(0)
 
-      stampAllElementsAtTime(A, b, ckt, t, dt, x, iter)
+      stampAllElementsAtTime(A, b, ckt, t, dt, x, iter, bjtJunctionState)
 
-      x = solveReal(A, b)
+      const xNext = solveReal(A, b)
+      let maxDelta = 0
+      if (hasTransistors) {
+        for (let k = 0; k < Nvar; k++) {
+          const delta = Math.abs((xNext[k] ?? 0) - (x[k] ?? 0))
+          if (delta > maxDelta) maxDelta = delta
+        }
+      }
+      x = xNext
 
       const switched = updateSwitchStatesFromSolution(ckt, x)
-      if (!switched) break
-      if (iter === 19) break
+      if (!switched && (!hasTransistors || (iter > 0 && maxDelta < 1e-7))) {
+        break
+      }
     }
+    xPrevStep = x
 
     for (let id = 1; id < ckt.nodes.count(); id++) {
       const idx = id - 1
@@ -216,6 +272,30 @@ function simulateTRAN(ckt: ParsedCircuit) {
       const exp_val = Math.exp(vd / v_thermal)
       const id = model.Is * (exp_val - 1)
       ;(elementCurrents[d.name] ||= []).push(id)
+    }
+
+    for (const m of ckt.M) {
+      const vd = m.nd === 0 ? 0 : (x[m.nd - 1] ?? 0)
+      const vg = m.ng === 0 ? 0 : (x[m.ng - 1] ?? 0)
+      const vs = m.ns === 0 ? 0 : (x[m.ns - 1] ?? 0)
+      const ev = evaluateMosfet(m, vd, vg, vs)
+      const series = elementCurrents[m.name] ?? []
+      series.push(ev.drainCurrent)
+      elementCurrents[m.name] = series
+      m.vgsPrev = vg - vs
+      m.vdsPrev = vd - vs
+    }
+
+    for (const q of ckt.Q) {
+      const vc = q.nc === 0 ? 0 : (x[q.nc - 1] ?? 0)
+      const vb = q.nb === 0 ? 0 : (x[q.nb - 1] ?? 0)
+      const ve = q.ne === 0 ? 0 : (x[q.ne - 1] ?? 0)
+      const ev = evaluateBjt(q, vc, vb, ve, q.vbePrev, q.vbcPrev, false)
+      const series = elementCurrents[q.name] ?? []
+      series.push(ev.ic)
+      elementCurrents[q.name] = series
+      q.vbePrev = ev.vbe
+      q.vbcPrev = ev.vbc
     }
 
     for (const c of ckt.C) {

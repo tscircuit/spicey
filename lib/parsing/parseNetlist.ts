@@ -31,6 +31,24 @@ type ParsedDiodeModel = {
   N: number
 }
 
+type ParsedMosfetModel = {
+  name: string
+  type: "nmos" | "pmos"
+  Vto: number
+  Kp: number
+  Lambda: number
+}
+
+type ParsedBjtModel = {
+  name: string
+  type: "npn" | "pnp"
+  Is: number
+  Bf: number
+  Br: number
+  Nf: number
+  Nr: number
+}
+
 type ParsedVoltageSource = {
   name: string
   n1: number
@@ -70,6 +88,31 @@ type ParsedSwitch = {
   isOn: boolean
 }
 
+type ParsedMosfet = {
+  name: string
+  nd: number
+  ng: number
+  ns: number
+  nb: number
+  modelName: string
+  model: ParsedMosfetModel | null
+  W: number
+  L: number
+  vgsPrev: number
+  vdsPrev: number
+}
+
+type ParsedBjt = {
+  name: string
+  nc: number
+  nb: number
+  ne: number
+  modelName: string
+  model: ParsedBjtModel | null
+  vbePrev: number
+  vbcPrev: number
+}
+
 type ParsedACAnalysis = {
   mode: "dec" | "lin"
   N: number
@@ -90,6 +133,8 @@ type ParsedCircuit = {
   V: ParsedVoltageSource[]
   S: ParsedSwitch[]
   D: ParsedDiode[]
+  M: ParsedMosfet[]
+  Q: ParsedBjt[]
   analyses: {
     ac: ParsedACAnalysis
     tran: ParsedTranAnalysis
@@ -101,6 +146,8 @@ type ParsedCircuit = {
   models: {
     vswitch: Map<string, ParsedVSwitchModel>
     diode: Map<string, ParsedDiodeModel>
+    mosfet: Map<string, ParsedMosfetModel>
+    bjt: Map<string, ParsedBjtModel>
   }
 }
 
@@ -123,6 +170,8 @@ function requireToken(tokens: string[], index: number, context: string) {
 function parseNetlist(text: string): ParsedCircuit {
   const vswitchModels = new Map<string, ParsedVSwitchModel>()
   const diodeModels = new Map<string, ParsedDiodeModel>()
+  const mosfetModels = new Map<string, ParsedMosfetModel>()
+  const bjtModels = new Map<string, ParsedBjtModel>()
 
   const ckt: ParsedCircuit = {
     nodes: new NodeIndex(),
@@ -132,10 +181,17 @@ function parseNetlist(text: string): ParsedCircuit {
     V: [],
     S: [],
     D: [],
+    M: [],
+    Q: [],
     analyses: { ac: null, tran: null },
     probes: { tran: [] },
     skipped: [],
-    models: { vswitch: vswitchModels, diode: diodeModels },
+    models: {
+      vswitch: vswitchModels,
+      diode: diodeModels,
+      mosfet: mosfetModels,
+      bjt: bjtModels,
+    },
   }
 
   const lines = text.split(/\r?\n/)
@@ -217,7 +273,7 @@ function parseNetlist(text: string): ParsedCircuit {
         if (type.includes("(")) {
           const idx = type.indexOf("(")
           paramsStr = type.slice(idx + 1)
-          type = type.slice(0, idx)
+          type = type.slice(0, idx).trim()
         }
         if (!paramsStr) {
           const rest = tokens.slice(3).join(" ")
@@ -279,6 +335,54 @@ function parseNetlist(text: string): ParsedCircuit {
             }
           }
           diodeModels.set(nameToken.toLowerCase(), model)
+        } else if (typeLower === "nmos" || typeLower === "pmos") {
+          const model: ParsedMosfetModel = {
+            name: nameToken,
+            type: typeLower,
+            Vto: 0,
+            Kp: 2e-5,
+            Lambda: 0,
+          }
+          if (paramsStr.length > 0) {
+            const assignments = paramsStr.split(/[\s,]+/).filter(Boolean)
+            for (const assignment of assignments) {
+              const [keyRaw, valueRaw] = assignment.split("=")
+              if (!keyRaw || valueRaw == null) continue
+              const key = keyRaw.toLowerCase()
+              const value = parseNumberWithUnits(valueRaw)
+              if (Number.isNaN(value)) continue
+              if (key === "vto" || key === "vt0") model.Vto = value
+              else if (key === "kp") model.Kp = value
+              else if (key === "lambda") model.Lambda = value
+            }
+          }
+          mosfetModels.set(nameToken.toLowerCase(), model)
+        } else if (typeLower === "npn" || typeLower === "pnp") {
+          const model: ParsedBjtModel = {
+            name: nameToken,
+            type: typeLower,
+            Is: 1e-16,
+            Bf: 100,
+            Br: 1,
+            Nf: 1,
+            Nr: 1,
+          }
+          if (paramsStr.length > 0) {
+            const assignments = paramsStr.split(/[\s,]+/).filter(Boolean)
+            for (const assignment of assignments) {
+              const [keyRaw, valueRaw] = assignment.split("=")
+              if (!keyRaw || valueRaw == null) continue
+              const key = keyRaw.toLowerCase()
+              const value = parseNumberWithUnits(valueRaw)
+              if (Number.isNaN(value)) continue
+              if (key === "is") model.Is = value
+              else if (key === "bf") model.Bf = value
+              else if (key === "br") model.Br = value
+              else if (key === "nf") model.Nf = value
+              else if (key === "nr") model.Nr = value
+            }
+          }
+          bjtModels.set(nameToken.toLowerCase(), model)
         } else {
           ckt.skipped.push(line)
         }
@@ -441,6 +545,97 @@ function parseNetlist(text: string): ParsedCircuit {
         } else {
           ckt.skipped.push(line)
         }
+      } else if (typeChar === "m") {
+        // M<name> <nd> <ng> <ns> [<nb>] <model> [W=...] [L=...]
+        const positional: string[] = []
+        const paramTokens: string[] = []
+        for (let i = 1; i < tokens.length; i++) {
+          const tok = tokens[i]!
+          if (tok.includes("=")) {
+            paramTokens.push(tok)
+          } else {
+            positional.push(tok)
+          }
+        }
+        if (positional.length >= 4) {
+          const nd = ckt.nodes.getOrCreate(
+            requireToken(positional, 0, "MOSFET missing drain node"),
+          )
+          const ng = ckt.nodes.getOrCreate(
+            requireToken(positional, 1, "MOSFET missing gate node"),
+          )
+          const ns = ckt.nodes.getOrCreate(
+            requireToken(positional, 2, "MOSFET missing source node"),
+          )
+          const hasBulk = positional.length >= 5
+          const nb = hasBulk
+            ? ckt.nodes.getOrCreate(
+                requireToken(positional, 3, "MOSFET missing bulk node"),
+              )
+            : ns
+          const modelName = requireToken(
+            positional,
+            hasBulk ? 4 : 3,
+            "MOSFET missing model",
+          )
+          let W = 1e-4
+          let L = 1e-4
+          for (const param of paramTokens) {
+            const [keyRaw, valueRaw] = param.split("=")
+            if (!keyRaw || valueRaw == null) continue
+            const key = keyRaw.toLowerCase()
+            const val = parseNumberWithUnits(valueRaw)
+            if (Number.isNaN(val) || val <= 0) continue
+            if (key === "w") W = val
+            else if (key === "l") L = val
+          }
+          ckt.M.push({
+            name,
+            nd,
+            ng,
+            ns,
+            nb,
+            modelName: modelName.toLowerCase(),
+            model: null,
+            W,
+            L,
+            vgsPrev: 0,
+            vdsPrev: 0,
+          })
+        } else {
+          ckt.skipped.push(line)
+        }
+      } else if (typeChar === "q") {
+        // Q<name> <nc> <nb> <ne> [<ns>] <model>
+        const positional = tokens.slice(1).filter((t) => !t.includes("="))
+        if (positional.length >= 4) {
+          const nc = ckt.nodes.getOrCreate(
+            requireToken(positional, 0, "BJT missing collector node"),
+          )
+          const nb = ckt.nodes.getOrCreate(
+            requireToken(positional, 1, "BJT missing base node"),
+          )
+          const ne = ckt.nodes.getOrCreate(
+            requireToken(positional, 2, "BJT missing emitter node"),
+          )
+          const modelName = requireToken(
+            positional,
+            positional.length >= 5 ? 4 : 3,
+            "BJT missing model",
+          )
+          ckt.Q.push({
+            name,
+            nc,
+            nb,
+            ne,
+            modelName: modelName.toLowerCase(),
+            model: null,
+            vbePrev: 0,
+            vbcPrev: 0,
+          })
+        } else {
+          ckt.skipped.push(line)
+        }
       } else {
         ckt.skipped.push(line)
       }
@@ -477,6 +672,24 @@ function parseNetlist(text: string): ParsedCircuit {
       )
     d.model = model
   }
+
+  for (const m of ckt.M) {
+    const model = mosfetModels.get(m.modelName)
+    if (!model)
+      throw new Error(
+        `Unknown .model ${m.modelName} referenced by mosfet ${m.name}`,
+      )
+    m.model = model
+  }
+
+  for (const q of ckt.Q) {
+    const model = bjtModels.get(q.modelName)
+    if (!model)
+      throw new Error(
+        `Unknown .model ${q.modelName} referenced by bjt ${q.name}`,
+      )
+    q.model = model
+  }
   return ckt
 }
 
@@ -489,6 +702,10 @@ export type {
   ParsedInductor,
   ParsedDiode,
   ParsedDiodeModel,
+  ParsedMosfet,
+  ParsedMosfetModel,
+  ParsedBjt,
+  ParsedBjtModel,
   ParsedVoltageSource,
   ParsedVSwitchModel,
   ParsedSwitch,
