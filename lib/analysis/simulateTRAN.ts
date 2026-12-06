@@ -6,6 +6,32 @@ import { stampAdmittanceReal } from "../stamping/stampAdmittanceReal"
 import { stampCurrentReal } from "../stamping/stampCurrentReal"
 import { stampVoltageSourceReal } from "../stamping/stampVoltageSourceReal"
 
+const DIODE_GMIN = 1e-12
+const NR_MAX_ITER = 50
+const NR_TOL = 1e-6
+
+type SimStep = {
+  t: number
+  record: boolean
+  isBreakpoint: boolean
+}
+
+/**
+ * SPICE pnjlim diode junction voltage limiter to ensure Newton-Raphson
+ * convergence without exponential overflow.
+ */
+function pnjlim(vnew: number, vold: number, vt: number, vcrit: number): number {
+  if (vnew > vcrit && Math.abs(vnew - vold) > 2 * vt) {
+    if (vold > 0) {
+      const arg = 1 + (vnew - vold) / vt
+      if (arg > 0) return vold + vt * Math.log(arg)
+      return vcrit
+    }
+    return vt * Math.log(vnew / vt)
+  }
+  return vnew
+}
+
 /**
  * Compute a stable timestep and number of steps for the transient analysis.
  * - If a non-zero dt is provided, use that.
@@ -19,6 +45,110 @@ function computeEffectiveTimeStep(dtRequested: number, tstop: number) {
 }
 
 /**
+ * Build the internal simulation schedule. When a PULSE source has switching
+ * phases faster than the requested `.tran` step, insert exact pulse edge
+ * breakpoints and internal substeps so switching converters do not alias.
+ */
+function buildSimulationSchedule(
+  ckt: ParsedCircuit,
+  dt: number,
+  steps: number,
+  tstop: number,
+): { schedule: SimStep[]; usesSubstepping: boolean } {
+  const pulseSources = ckt.V.flatMap((vs) =>
+    vs.pulse && Number.isFinite(vs.pulse.period) && vs.pulse.period > EPS
+      ? [vs.pulse]
+      : [],
+  )
+
+  let minPulsePhase = Number.POSITIVE_INFINITY
+  for (const p of pulseSources) {
+    const offDuration = Math.max(p.period - p.tr - p.ton - p.tf, 0)
+    if (p.ton > EPS) minPulsePhase = Math.min(minPulsePhase, p.ton)
+    if (offDuration > EPS) minPulsePhase = Math.min(minPulsePhase, offDuration)
+  }
+
+  // Only engage internal breakpoint sub-stepping when the requested .tran
+  // timestep cannot resolve the pulse phases cleanly (avoids changing output
+  // sampling for circuits already simulated with a fine .tran timestep).
+  const needsSubstepping =
+    Number.isFinite(minPulsePhase) && dt > minPulsePhase / 8
+
+  if (!needsSubstepping) {
+    const schedule: SimStep[] = []
+    for (let step = 0; step <= steps; step++) {
+      schedule.push({ t: step * dt, record: true, isBreakpoint: step === 0 })
+    }
+    return { schedule, usesSubstepping: false }
+  }
+
+  // Record pulse phase-end breakpoints in addition to .tran grid points when
+  // the requested .tran step is at least as wide as a switching phase.
+  const recordPulsePhaseEnds = dt >= minPulsePhase
+
+  const events = new Map<number, { record: boolean; isBreakpoint: boolean }>()
+  const addEvent = (t: number, record: boolean, isBreakpoint: boolean) => {
+    if (t < 0 || t > tstop + 1e-12) return
+    const clamped = Math.min(Math.max(t, 0), tstop)
+    const key = Math.round(clamped * 1e12)
+    const prev = events.get(key)
+    if (prev) {
+      prev.record = prev.record || record
+      prev.isBreakpoint = prev.isBreakpoint || isBreakpoint
+    } else {
+      events.set(key, { record, isBreakpoint })
+    }
+  }
+
+  for (let step = 0; step <= steps; step++) {
+    addEvent(step * dt, true, step === 0)
+  }
+
+  for (const p of pulseSources) {
+    const maxCycles = Math.min(
+      p.ncycles,
+      Math.ceil((tstop - p.td) / p.period) + 1,
+    )
+    for (let k = 0; k < maxCycles; k++) {
+      const base = p.td + k * p.period
+      if (base > tstop) break
+      addEvent(base, false, true)
+      addEvent(base + p.tr, false, true)
+      addEvent(base + p.tr + p.ton, recordPulsePhaseEnds, true)
+      addEvent(base + p.tr + p.ton + p.tf, false, true)
+    }
+  }
+
+  const sortedEvents = Array.from(events.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([key, meta]) => ({ t: key / 1e12, ...meta }))
+
+  const maxSubDt = Math.min(dt, Math.max(minPulsePhase / 8, tstop / 5000))
+  const schedule: SimStep[] = []
+  for (let i = 0; i < sortedEvents.length; i++) {
+    const curr = sortedEvents[i]!
+    if (i === 0) {
+      schedule.push(curr)
+      continue
+    }
+    const prev = sortedEvents[i - 1]!
+    const span = curr.t - prev.t
+    if (span <= 1e-13) continue
+    const nSub = Math.max(1, Math.ceil(span / maxSubDt))
+    for (let s = 1; s < nSub; s++) {
+      schedule.push({
+        t: prev.t + (span * s) / nSub,
+        record: false,
+        isBreakpoint: false,
+      })
+    }
+    schedule.push(curr)
+  }
+
+  return { schedule, usesSubstepping: true }
+}
+
+/**
  * Stamps all elements (R, C, L, switches, voltage sources, diodes) into A and b
  * for the given time t and Newton iteration.
  */
@@ -28,8 +158,10 @@ function stampAllElementsAtTime(
   ckt: ParsedCircuit,
   t: number,
   dt: number,
-  x: number[],
-  iter: number,
+  vdCur: number[],
+  useTrapezoidal: boolean,
+  cIPrev: number[],
+  lVPrev: number[],
 ) {
   // Resistors (conductance to ground and between nodes)
   for (const r of ckt.R) {
@@ -37,19 +169,40 @@ function stampAllElementsAtTime(
     stampAdmittanceReal(A, ckt.nodes, r.n1, r.n2, G)
   }
 
-  // Capacitors via Thevenin companion: Gc and Ieq
-  for (const c of ckt.C) {
-    const Gc = c.C / Math.max(dt, EPS)
-    stampAdmittanceReal(A, ckt.nodes, c.n1, c.n2, Gc)
-    const Ieq = -Gc * c.vPrev
-    stampCurrentReal(b, ckt.nodes, c.n1, c.n2, Ieq)
+  // Capacitors via companion model (Trapezoidal or Backward Euler)
+  for (let ci = 0; ci < ckt.C.length; ci++) {
+    const c = ckt.C[ci]!
+    if (useTrapezoidal) {
+      const Gc = (2 * c.C) / Math.max(dt, EPS)
+      stampAdmittanceReal(A, ckt.nodes, c.n1, c.n2, Gc)
+      const Ieq = -Gc * c.vPrev - (cIPrev[ci] ?? 0)
+      stampCurrentReal(b, ckt.nodes, c.n1, c.n2, Ieq)
+    } else {
+      const Gc = c.C / Math.max(dt, EPS)
+      stampAdmittanceReal(A, ckt.nodes, c.n1, c.n2, Gc)
+      const Ieq = -Gc * c.vPrev
+      stampCurrentReal(b, ckt.nodes, c.n1, c.n2, Ieq)
+    }
   }
 
-  // Inductors via Norton companion: Gl and current source
-  for (const l of ckt.L) {
-    const Gl = Math.max(dt, EPS) / l.L
-    stampAdmittanceReal(A, ckt.nodes, l.n1, l.n2, Gl)
-    stampCurrentReal(b, ckt.nodes, l.n1, l.n2, l.iPrev)
+  // Inductors via Norton companion model (Trapezoidal or Backward Euler)
+  for (let li = 0; li < ckt.L.length; li++) {
+    const l = ckt.L[li]!
+    if (useTrapezoidal) {
+      const Gl = Math.max(dt, EPS) / (2 * l.L)
+      stampAdmittanceReal(A, ckt.nodes, l.n1, l.n2, Gl)
+      stampCurrentReal(
+        b,
+        ckt.nodes,
+        l.n1,
+        l.n2,
+        l.iPrev + Gl * (lVPrev[li] ?? 0),
+      )
+    } else {
+      const Gl = Math.max(dt, EPS) / l.L
+      stampAdmittanceReal(A, ckt.nodes, l.n1, l.n2, Gl)
+      stampCurrentReal(b, ckt.nodes, l.n1, l.n2, l.iPrev)
+    }
   }
 
   // Voltage-controlled switches as conductances based on last state
@@ -69,32 +222,20 @@ function stampAllElementsAtTime(
   }
 
   // Diodes (Shockley model) using companion linearization for Newton step
-  for (const d of ckt.D) {
+  for (let di = 0; di < ckt.D.length; di++) {
+    const d = ckt.D[di]!
     const model = d.model
     if (!model) continue
 
     const { nPlus, nMinus } = d
+    const vThermal = model.N * VT_300K
+    const vd = vdCur[di] ?? d.vdPrev
 
-    const vp_idx = ckt.nodes.matrixIndexOfNode(nPlus)
-    const vn_idx = ckt.nodes.matrixIndexOfNode(nMinus)
-
-    const v_plus_prev_iter = nPlus === 0 ? 0 : (x[vp_idx] ?? 0)
-    const v_minus_prev_iter = nMinus === 0 ? 0 : (x[vn_idx] ?? 0)
-    const vd_prev_iter = v_plus_prev_iter - v_minus_prev_iter
-
-    const vd = iter === 0 ? d.vdPrev : vd_prev_iter
-
-    // Diode equation with Shockley model, using companion model for NR
-    const v_thermal = model.N * VT_300K
-    let vd_limited = vd
-    if (vd > 0.8) vd_limited = 0.8 // prevent overflow
-    if (vd < -1.0) vd_limited = -1.0 // limit reverse voltage
-
-    const exp_val = Math.exp(vd_limited / v_thermal)
-    const id = model.Is * (exp_val - 1)
-    const gd = Math.max((model.Is / v_thermal) * exp_val, 1e-12)
-
-    const ieq = id - gd * vd_limited
+    const expArg = Math.min(Math.max(vd / vThermal, -40), 80)
+    const expVal = Math.exp(expArg)
+    const id = model.Is * (expVal - 1) + DIODE_GMIN * vd
+    const gd = (model.Is / vThermal) * expVal + DIODE_GMIN
+    const ieq = id - gd * vd
 
     stampAdmittanceReal(A, ckt.nodes, nPlus, nMinus, gd)
     stampCurrentReal(b, ckt.nodes, nPlus, nMinus, ieq)
@@ -115,7 +256,9 @@ function updateSwitchStatesFromSolution(ckt: ParsedCircuit, x: number[]) {
     const vctrl = vp - vn
     let nextState = sw.isOn
     if (sw.isOn) {
-      if (vctrl < model.Voff) nextState = false
+      const shouldTurnOff =
+        model.Voff === model.Von ? vctrl <= model.Voff : vctrl < model.Voff
+      if (shouldTurnOff) nextState = false
     } else if (vctrl > model.Von) {
       nextState = true
     }
@@ -130,7 +273,13 @@ function updateSwitchStatesFromSolution(ckt: ParsedCircuit, x: number[]) {
 function simulateTRAN(ckt: ParsedCircuit) {
   if (!ckt.analyses.tran) return null
   const { dt: dtRequested, tstop } = ckt.analyses.tran
-  const { dt, steps } = computeEffectiveTimeStep(dtRequested, tstop)
+  const { dt: nominalDt, steps } = computeEffectiveTimeStep(dtRequested, tstop)
+  const { schedule, usesSubstepping } = buildSimulationSchedule(
+    ckt,
+    nominalDt,
+    steps,
+    tstop,
+  )
 
   const nNodeVars = ckt.nodes.count() - 1
   const nVsrc = ckt.V.length
@@ -143,98 +292,182 @@ function simulateTRAN(ckt: ParsedCircuit) {
   })
   const elementCurrents: Record<string, number[]> = {}
 
-  let t = 0
-  for (let step = 0; step <= steps; step++, t = step * dt) {
-    times.push(t)
-    let x = new Array(Nvar).fill(0)
+  const cIPrev = ckt.C.map(() => 0)
+  const lVPrev = ckt.L.map(() => 0)
+  let prevWasBreakpoint = true
+  let xPrev = new Array(Nvar).fill(0)
 
-    for (let iter = 0; iter < 20; iter++) {
+  for (let stepIdx = 0; stepIdx < schedule.length; stepIdx++) {
+    const { t, record, isBreakpoint } = schedule[stepIdx]!
+    const dt =
+      stepIdx === 0
+        ? usesSubstepping
+          ? 1e-9
+          : nominalDt
+        : t - schedule[stepIdx - 1]!.t
+    const useTrapezoidal = usesSubstepping && stepIdx > 0 && !prevWasBreakpoint
+
+    let x = xPrev.slice()
+    const vdCur = ckt.D.map((d) => d.vdPrev)
+    let stepHadSwitchTransition = false
+
+    for (let iter = 0; iter < NR_MAX_ITER; iter++) {
       const A = Array.from({ length: Nvar }, () => new Array(Nvar).fill(0))
       const b = new Array(Nvar).fill(0)
 
-      stampAllElementsAtTime(A, b, ckt, t, dt, x, iter)
+      stampAllElementsAtTime(
+        A,
+        b,
+        ckt,
+        t,
+        dt,
+        vdCur,
+        useTrapezoidal,
+        cIPrev,
+        lVPrev,
+      )
 
-      x = solveReal(A, b)
+      const xNew = solveReal(A, b)
+      const switched = updateSwitchStatesFromSolution(ckt, xNew)
+      if (switched) stepHadSwitchTransition = true
 
-      const switched = updateSwitchStatesFromSolution(ckt, x)
-      if (!switched) break
-      if (iter === 19) break
-    }
+      let diodeConverged = true
+      if (ckt.D.length > 0) {
+        for (let di = 0; di < ckt.D.length; di++) {
+          const d = ckt.D[di]!
+          if (!d.model) continue
+          const vThermal = d.model.N * VT_300K
+          const vcrit =
+            vThermal * Math.log(vThermal / (Math.SQRT2 * d.model.Is))
+          const vp = d.nPlus === 0 ? 0 : (xNew[d.nPlus - 1] ?? 0)
+          const vn = d.nMinus === 0 ? 0 : (xNew[d.nMinus - 1] ?? 0)
+          const vdRaw = vp - vn
+          const vdLim = pnjlim(vdRaw, vdCur[di]!, vThermal, vcrit)
+          if (
+            Math.abs(vdLim - vdCur[di]!) > NR_TOL ||
+            Math.abs(vdRaw - vdLim) > NR_TOL
+          ) {
+            diodeConverged = false
+          }
+          vdCur[di] = vdLim
+        }
+      }
 
-    for (let id = 1; id < ckt.nodes.count(); id++) {
-      const idx = id - 1
-      const nodeName = ckt.nodes.rev[id]
-      if (!nodeName) continue
-      const series = nodeVoltages[nodeName]
-      if (!series) continue
-      series.push(x[idx] ?? 0)
-    }
+      let maxDiff = 0
+      if (ckt.D.length > 0) {
+        for (let i = 0; i < Nvar; i++) {
+          const diff = Math.abs((xNew[i] ?? 0) - (x[i] ?? 0))
+          if (diff > maxDiff) maxDiff = diff
+        }
+      }
 
-    for (const r of ckt.R) {
-      const v1 = r.n1 === 0 ? 0 : (x[r.n1 - 1] ?? 0)
-      const v2 = r.n2 === 0 ? 0 : (x[r.n2 - 1] ?? 0)
-      const i = (v1 - v2) / r.R
-      ;(elementCurrents[r.name] ||= []).push(i)
-    }
-    for (const c of ckt.C) {
-      const v1 = c.n1 === 0 ? 0 : (x[c.n1 - 1] ?? 0)
-      const v2 = c.n2 === 0 ? 0 : (x[c.n2 - 1] ?? 0)
-      const i = (c.C * (v1 - v2 - c.vPrev)) / Math.max(dt, EPS)
-      ;(elementCurrents[c.name] ||= []).push(i)
-    }
-    for (const l of ckt.L) {
-      const v1 = l.n1 === 0 ? 0 : (x[l.n1 - 1] ?? 0)
-      const v2 = l.n2 === 0 ? 0 : (x[l.n2 - 1] ?? 0)
-      const Gl = Math.max(dt, EPS) / l.L
-      const i = Gl * (v1 - v2) + l.iPrev
-      ;(elementCurrents[l.name] ||= []).push(i)
-    }
-    for (const vs of ckt.V) {
-      const i = x[vs.index] ?? 0
-      ;(elementCurrents[vs.name] ||= []).push(i)
-    }
-    for (const sw of ckt.S) {
-      const model = sw.model
-      if (!model) continue
-      const v1 = sw.n1 === 0 ? 0 : (x[sw.n1 - 1] ?? 0)
-      const v2 = sw.n2 === 0 ? 0 : (x[sw.n2 - 1] ?? 0)
-      const Rvalue = sw.isOn ? model.Ron : model.Roff
-      const Rclamped = Math.max(Math.abs(Rvalue), EPS)
-      const i = (v1 - v2) / Rclamped
-      ;(elementCurrents[sw.name] ||= []).push(i)
+      x = xNew
+      if (!switched && diodeConverged && maxDiff <= NR_TOL) break
     }
 
-    // Diode current calculation
-    for (const d of ckt.D) {
-      if (!d.model) continue
-      const { nPlus, nMinus, model } = d
-      const v1 = nPlus === 0 ? 0 : (x[nPlus - 1] ?? 0)
-      const v2 = nMinus === 0 ? 0 : (x[nMinus - 1] ?? 0)
-      const vd = v1 - v2
+    xPrev = x
 
-      const v_thermal = model.N * VT_300K
-      const exp_val = Math.exp(vd / v_thermal)
-      const id = model.Is * (exp_val - 1)
-      ;(elementCurrents[d.name] ||= []).push(id)
+    if (record) {
+      times.push(t)
+      for (let id = 1; id < ckt.nodes.count(); id++) {
+        const idx = id - 1
+        const nodeName = ckt.nodes.rev[id]
+        if (!nodeName) continue
+        const series = nodeVoltages[nodeName]
+        if (!series) continue
+        series.push(x[idx] ?? 0)
+      }
+
+      for (const r of ckt.R) {
+        const v1 = r.n1 === 0 ? 0 : (x[r.n1 - 1] ?? 0)
+        const v2 = r.n2 === 0 ? 0 : (x[r.n2 - 1] ?? 0)
+        const i = (v1 - v2) / r.R
+        ;(elementCurrents[r.name] ||= []).push(i)
+      }
+      for (let ci = 0; ci < ckt.C.length; ci++) {
+        const c = ckt.C[ci]!
+        const v1 = c.n1 === 0 ? 0 : (x[c.n1 - 1] ?? 0)
+        const v2 = c.n2 === 0 ? 0 : (x[c.n2 - 1] ?? 0)
+        const i = useTrapezoidal
+          ? ((2 * c.C) / Math.max(dt, EPS)) * (v1 - v2 - c.vPrev) -
+            (cIPrev[ci] ?? 0)
+          : (c.C * (v1 - v2 - c.vPrev)) / Math.max(dt, EPS)
+        ;(elementCurrents[c.name] ||= []).push(i)
+      }
+      for (let li = 0; li < ckt.L.length; li++) {
+        const l = ckt.L[li]!
+        const v1 = l.n1 === 0 ? 0 : (x[l.n1 - 1] ?? 0)
+        const v2 = l.n2 === 0 ? 0 : (x[l.n2 - 1] ?? 0)
+        const vNow = v1 - v2
+        const i = useTrapezoidal
+          ? l.iPrev +
+            (Math.max(dt, EPS) / (2 * l.L)) * (vNow + (lVPrev[li] ?? 0))
+          : (Math.max(dt, EPS) / l.L) * vNow + l.iPrev
+        ;(elementCurrents[l.name] ||= []).push(i)
+      }
+      for (const vs of ckt.V) {
+        const i = x[vs.index] ?? 0
+        ;(elementCurrents[vs.name] ||= []).push(i)
+      }
+      for (const sw of ckt.S) {
+        const model = sw.model
+        if (!model) continue
+        const v1 = sw.n1 === 0 ? 0 : (x[sw.n1 - 1] ?? 0)
+        const v2 = sw.n2 === 0 ? 0 : (x[sw.n2 - 1] ?? 0)
+        const Rvalue = sw.isOn ? model.Ron : model.Roff
+        const Rclamped = Math.max(Math.abs(Rvalue), EPS)
+        const i = (v1 - v2) / Rclamped
+        ;(elementCurrents[sw.name] ||= []).push(i)
+      }
+
+      // Diode current calculation
+      for (let di = 0; di < ckt.D.length; di++) {
+        const d = ckt.D[di]!
+        if (!d.model) continue
+        const { model } = d
+        const vd = vdCur[di] ?? 0
+        const vThermal = model.N * VT_300K
+        const expArg = Math.min(Math.max(vd / vThermal, -40), 80)
+        const id = model.Is * (Math.exp(expArg) - 1) + DIODE_GMIN * vd
+        ;(elementCurrents[d.name] ||= []).push(id)
+      }
     }
 
-    for (const c of ckt.C) {
-      const v1 = c.n1 === 0 ? 0 : (x[c.n1 - 1] ?? 0)
-      const v2 = c.n2 === 0 ? 0 : (x[c.n2 - 1] ?? 0)
-      c.vPrev = v1 - v2
-    }
-    for (const l of ckt.L) {
-      const v1 = l.n1 === 0 ? 0 : (x[l.n1 - 1] ?? 0)
-      const v2 = l.n2 === 0 ? 0 : (x[l.n2 - 1] ?? 0)
-      const Gl = Math.max(dt, EPS) / l.L
-      l.iPrev = Gl * (v1 - v2) + l.iPrev
+    if (!usesSubstepping || stepIdx > 0) {
+      for (let ci = 0; ci < ckt.C.length; ci++) {
+        const c = ckt.C[ci]!
+        const v1 = c.n1 === 0 ? 0 : (x[c.n1 - 1] ?? 0)
+        const v2 = c.n2 === 0 ? 0 : (x[c.n2 - 1] ?? 0)
+        const vNow = v1 - v2
+        if (useTrapezoidal) {
+          cIPrev[ci] =
+            ((2 * c.C) / Math.max(dt, EPS)) * (vNow - c.vPrev) -
+            (cIPrev[ci] ?? 0)
+        } else {
+          cIPrev[ci] = (c.C * (vNow - c.vPrev)) / Math.max(dt, EPS)
+        }
+        c.vPrev = vNow
+      }
+      for (let li = 0; li < ckt.L.length; li++) {
+        const l = ckt.L[li]!
+        const v1 = l.n1 === 0 ? 0 : (x[l.n1 - 1] ?? 0)
+        const v2 = l.n2 === 0 ? 0 : (x[l.n2 - 1] ?? 0)
+        const vNow = v1 - v2
+        if (useTrapezoidal) {
+          l.iPrev =
+            l.iPrev +
+            (Math.max(dt, EPS) / (2 * l.L)) * (vNow + (lVPrev[li] ?? 0))
+        } else {
+          l.iPrev = (Math.max(dt, EPS) / l.L) * vNow + l.iPrev
+        }
+        lVPrev[li] = vNow
+      }
     }
 
-    for (const d of ckt.D) {
-      const v1 = d.nPlus === 0 ? 0 : (x[d.nPlus - 1] ?? 0)
-      const v2 = d.nMinus === 0 ? 0 : (x[d.nMinus - 1] ?? 0)
-      d.vdPrev = v1 - v2
+    for (let di = 0; di < ckt.D.length; di++) {
+      ckt.D[di]!.vdPrev = vdCur[di]!
     }
+    prevWasBreakpoint = isBreakpoint || stepHadSwitchTransition
   }
 
   if (ckt.probes.tran.length > 0) {
