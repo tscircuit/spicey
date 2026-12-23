@@ -1,10 +1,14 @@
 import { EPS } from "../constants/EPS"
 import { VT_300K } from "../constants/physics"
+import {
+  factorReal,
+  type RealFactorization,
+  solveFactoredReal,
+} from "../math/solveReal"
 import { solveReal } from "../math/solveReal"
 import type { ParsedCircuit } from "../parsing/parseNetlist"
 import { stampAdmittanceReal } from "../stamping/stampAdmittanceReal"
 import { stampCurrentReal } from "../stamping/stampCurrentReal"
-import { stampVoltageSourceReal } from "../stamping/stampVoltageSourceReal"
 
 /**
  * Compute a stable timestep and number of steps for the transient analysis.
@@ -19,14 +23,14 @@ function computeEffectiveTimeStep(dtRequested: number, tstop: number) {
 }
 
 /**
- * Stamps all elements (R, C, L, switches, voltage sources, diodes) into A and b
- * for the given time t and Newton iteration.
+ * Stamps the system matrix A for R, C, L, switches, voltage sources and
+ * diodes at the given timestep and Newton iteration. The right-hand side b is
+ * stamped separately by {@link stampRhsAtTime} so that A can be factored once
+ * and reused while it stays unchanged.
  */
-function stampAllElementsAtTime(
+function stampMatrixAtTime(
   A: number[][],
-  b: number[],
   ckt: ParsedCircuit,
-  t: number,
   dt: number,
   x: number[],
   iter: number,
@@ -37,19 +41,16 @@ function stampAllElementsAtTime(
     stampAdmittanceReal(A, ckt.nodes, r.n1, r.n2, G)
   }
 
-  // Capacitors via Thevenin companion: Gc and Ieq
+  // Capacitors via Thevenin companion: Gc
   for (const c of ckt.C) {
     const Gc = c.C / Math.max(dt, EPS)
     stampAdmittanceReal(A, ckt.nodes, c.n1, c.n2, Gc)
-    const Ieq = -Gc * c.vPrev
-    stampCurrentReal(b, ckt.nodes, c.n1, c.n2, Ieq)
   }
 
-  // Inductors via Norton companion: Gl and current source
+  // Inductors via Norton companion: Gl
   for (const l of ckt.L) {
     const Gl = Math.max(dt, EPS) / l.L
     stampAdmittanceReal(A, ckt.nodes, l.n1, l.n2, Gl)
-    stampCurrentReal(b, ckt.nodes, l.n1, l.n2, l.iPrev)
   }
 
   // Voltage-controlled switches as conductances based on last state
@@ -62,13 +63,91 @@ function stampAllElementsAtTime(
     stampAdmittanceReal(A, ckt.nodes, sw.n1, sw.n2, G)
   }
 
-  // Independent voltage sources (DC or waveform)
+  // Independent voltage sources (branch equations in A)
   for (const vs of ckt.V) {
-    const Vt = vs.waveform ? vs.waveform(t) : vs.dc || 0
-    stampVoltageSourceReal(A, b, ckt.nodes, vs, Vt)
+    const i1 = ckt.nodes.matrixIndexOfNode(vs.n1)
+    const i2 = ckt.nodes.matrixIndexOfNode(vs.n2)
+    const j = vs.index
+    if (i1 >= 0) {
+      const row1 = A[i1]
+      if (!row1)
+        throw new Error("Matrix row missing while stamping voltage source")
+      row1[j] = (row1[j] ?? 0) + 1
+    }
+    if (i2 >= 0) {
+      const row2 = A[i2]
+      if (!row2)
+        throw new Error("Matrix row missing while stamping voltage source")
+      row2[j] = (row2[j] ?? 0) - 1
+    }
+    const branchRow = A[j]
+    if (!branchRow)
+      throw new Error("Branch row missing while stamping voltage source")
+    if (i1 >= 0) branchRow[i1] = (branchRow[i1] ?? 0) + 1
+    if (i2 >= 0) branchRow[i2] = (branchRow[i2] ?? 0) - 1
   }
 
   // Diodes (Shockley model) using companion linearization for Newton step
+  for (const d of ckt.D) {
+    const model = d.model
+    if (!model) continue
+
+    const { nPlus, nMinus } = d
+
+    const vp_idx = ckt.nodes.matrixIndexOfNode(nPlus)
+    const vn_idx = ckt.nodes.matrixIndexOfNode(nMinus)
+
+    const v_plus_prev_iter = nPlus === 0 ? 0 : (x[vp_idx] ?? 0)
+    const v_minus_prev_iter = nMinus === 0 ? 0 : (x[vn_idx] ?? 0)
+    const vd_prev_iter = v_plus_prev_iter - v_minus_prev_iter
+
+    const vd = iter === 0 ? d.vdPrev : vd_prev_iter
+
+    // Diode equation with Shockley model, using companion model for NR
+    const v_thermal = model.N * VT_300K
+    let vd_limited = vd
+    if (vd > 0.8) vd_limited = 0.8 // prevent overflow
+    if (vd < -1.0) vd_limited = -1.0 // limit reverse voltage
+
+    const exp_val = Math.exp(vd_limited / v_thermal)
+    const gd = Math.max((model.Is / v_thermal) * exp_val, 1e-12)
+
+    stampAdmittanceReal(A, ckt.nodes, nPlus, nMinus, gd)
+  }
+}
+
+/**
+ * Stamps the right-hand side b at time t. The order of elements matches the
+ * original combined stamping pass (C, L, V, D) so every floating point
+ * addition happens in the same order.
+ */
+function stampRhsAtTime(
+  b: number[],
+  ckt: ParsedCircuit,
+  t: number,
+  dt: number,
+  x: number[],
+  iter: number,
+) {
+  // Capacitors via Thevenin companion: Ieq
+  for (const c of ckt.C) {
+    const Gc = c.C / Math.max(dt, EPS)
+    const Ieq = -Gc * c.vPrev
+    stampCurrentReal(b, ckt.nodes, c.n1, c.n2, Ieq)
+  }
+
+  // Inductors via Norton companion: current source
+  for (const l of ckt.L) {
+    stampCurrentReal(b, ckt.nodes, l.n1, l.n2, l.iPrev)
+  }
+
+  // Independent voltage sources (DC or waveform)
+  for (const vs of ckt.V) {
+    const Vt = vs.waveform ? vs.waveform(t) : vs.dc || 0
+    b[vs.index] = (b[vs.index] ?? 0) + Vt
+  }
+
+  // Diodes (Shockley model) companion current source
   for (const d of ckt.D) {
     const model = d.model
     if (!model) continue
@@ -96,7 +175,6 @@ function stampAllElementsAtTime(
 
     const ieq = id - gd * vd_limited
 
-    stampAdmittanceReal(A, ckt.nodes, nPlus, nMinus, gd)
     stampCurrentReal(b, ckt.nodes, nPlus, nMinus, ieq)
   }
 }
@@ -135,6 +213,7 @@ function simulateTRAN(ckt: ParsedCircuit) {
   const nNodeVars = ckt.nodes.count() - 1
   const nVsrc = ckt.V.length
   const Nvar = nNodeVars + nVsrc
+  const hasDiodes = ckt.D.length > 0
 
   const times: number[] = []
   const nodeVoltages: Record<string, number[]> = {}
@@ -143,22 +222,53 @@ function simulateTRAN(ckt: ParsedCircuit) {
   })
   const elementCurrents: Record<string, number[]> = {}
 
+  // The system matrix only depends on the companion conductances and the
+  // switch/diode states. For linear circuits it is identical on every step,
+  // so its LU factorization is computed once and reused instead of
+  // eliminating the full matrix again. The factor is rebuilt whenever the
+  // switch/diode state changes the matrix.
+  let cachedFactor: RealFactorization | null = null
+  let cachedMatrix: number[][] | null = null
+  let matrixDirty = true
+
   let t = 0
   for (let step = 0; step <= steps; step++, t = step * dt) {
     times.push(t)
     let x = new Array(Nvar).fill(0)
 
-    for (let iter = 0; iter < 20; iter++) {
-      const A = Array.from({ length: Nvar }, () => new Array(Nvar).fill(0))
-      const b = new Array(Nvar).fill(0)
+    if (hasDiodes) {
+      // Diode linearization changes the matrix on every Newton iteration, so
+      // solve each iteration from scratch like before.
+      for (let iter = 0; iter < 20; iter++) {
+        const A = Array.from({ length: Nvar }, () => new Array(Nvar).fill(0))
+        const b = new Array(Nvar).fill(0)
+        stampMatrixAtTime(A, ckt, dt, x, iter)
+        stampRhsAtTime(b, ckt, t, dt, x, iter)
+        x = solveReal(A, b)
+        const switched = updateSwitchStatesFromSolution(ckt, x)
+        if (!switched) break
+        if (iter === 19) break
+      }
+    } else {
+      for (let iter = 0; iter < 20; iter++) {
+        const b = new Array(Nvar).fill(0)
 
-      stampAllElementsAtTime(A, b, ckt, t, dt, x, iter)
+        if (!cachedFactor || matrixDirty) {
+          const A = Array.from({ length: Nvar }, () => new Array(Nvar).fill(0))
+          stampMatrixAtTime(A, ckt, dt, x, iter)
+          cachedFactor = factorReal(A)
+          cachedMatrix = A
+          matrixDirty = false
+        }
 
-      x = solveReal(A, b)
+        stampRhsAtTime(b, ckt, t, dt, x, iter)
+        x = solveFactoredReal(cachedFactor, b, cachedMatrix ?? undefined)
 
-      const switched = updateSwitchStatesFromSolution(ckt, x)
-      if (!switched) break
-      if (iter === 19) break
+        const switched = updateSwitchStatesFromSolution(ckt, x)
+        if (switched) matrixDirty = true
+        if (!switched) break
+        if (iter === 19) break
+      }
     }
 
     for (let id = 1; id < ckt.nodes.count(); id++) {
